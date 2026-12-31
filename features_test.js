@@ -1,0 +1,20 @@
+// Notification categories, consent versions, timeline visibility, milestones, follow-up status, erasure in later backups.
+const {spawn,execFileSync}=require('child_process'),assert=require('assert'),fs=require('fs');
+const dir=fs.mkdtempSync(require('os').tmpdir()+'/feat-'),env={...process.env,REQUIRE_MFA:'0',DB:dir+'/care.db',PORT:3983,BACKUP_KEY:'ef'.repeat(32),ADMIN_EMAIL:'a@x.test',ADMIN_PASSWORD:'test-password-1'};
+const s=spawn('node',['server.js'],{cwd:__dirname,env,stdio:'ignore'});
+const client=async email=>{let cookie='';const c=async(p,b,want=200)=>{const r=await fetch('http://127.0.0.1:3983/api/'+p,{method:b?'POST':'GET',headers:{cookie,'content-type':'application/json'},body:b&&JSON.stringify(b)});const d=await r.json();assert.equal(r.status,want,p+' '+d.error);cookie=r.headers.get('set-cookie')?.split(';')[0]||cookie;return d};await c('login',{email,password:'test-password-1'});return c};
+(async()=>{try{await new Promise(r=>setTimeout(r,900));const admin=await client('a@x.test');await admin('users',{name:'D',email:'d@x.test',password:'test-password-1',roles:['doctor']});
+ const doc=await client('d@x.test'),{id}=await doc('patients',{name:'P',email:'p@x.test',password:'test-password-1'}),pt=await client('p@x.test'),base='patients/'+id;
+ await pt(base+'/consent',{granted:true,version:1});await admin('consent-docs',{body:'New terms',material:'1'});await pt(base+'/consent',{granted:true,version:1},409);
+ let v=await pt(base);assert(v.ai_consent_version<v.required);await pt(base+'/consent',{granted:true,version:2});await pt(base+'/consent',{granted:false});
+ assert.deepEqual((await pt(base)).consents.map(c=>[c.granted,c.doc]),[[0,2],[1,2],[1,1]]);
+ await pt('preferences',{appointment:'off'});await doc('preferences',{appointment:'off'},403);await pt(base+'/appointments',{at:'2099-01-01T10:00:00.000Z',reason:'r'});await doc(base+'/appointments',{at:'2099-02-01T10:00:00.000Z',reason:'r'});
+ assert(!(await pt('notifications')).some(n=>/appointment/i.test(n.body)));assert((await doc('notifications')).some(n=>/appointment/i.test(n.body)));
+ await doc(base+'/notes',{kind:'note',body:'INTERNAL-ONLY'});await doc(base+'/notes',{kind:'plan',body:'PLAN-TEXT'});
+ const mine=JSON.stringify(await pt(base+'/timeline')),theirs=JSON.stringify(await doc(base+'/timeline'));assert(mine.includes('PLAN-TEXT')&&!mine.includes('INTERNAL-ONLY')&&theirs.includes('INTERNAL-ONLY'));await admin(base+'/timeline',null,404);
+ await pt(base+'/milestones',{title:'x'},403);await doc(base+'/milestones',{title:'Walk daily'});await doc('milestones/1',{});assert((await pt(base)).milestones[0].done_at);
+ await doc(base+'/followup',{date:'2099-01-01'});await doc(base+'/followup',{done:true});assert((await doc('patients'))[0].follow_done);
+ await admin('measures',{name:'Weight',unit:'kg'});await pt(base+'/readings',{measure_id:1,value:'987654'});await admin(base+'/erase',{confirm:'p@x.test'});
+ execFileSync('node',['backup.js',dir+'/bk'],{cwd:__dirname,env,stdio:'ignore'});execFileSync('node',['restore.js',dir+'/bk'],{cwd:__dirname,env:{...env,DB:dir+'/r.db'},stdio:'ignore'});
+ const {DatabaseSync}=require('node:sqlite'),r=new DatabaseSync(dir+'/r.db');for(const t of ['messages','readings','recs'])assert.equal(r.prepare('select count(*) n from '+t).get().n,0);
+ console.log('PASS: features')}catch(e){console.error('FAIL',e.message);process.exitCode=1}finally{s.kill()}})();

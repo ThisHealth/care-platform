@@ -1,0 +1,29 @@
+@'
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Build output
+dist/
+build/
+coverage/
+
+# Local configuration
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Private keys and credentials
+*.pem
+*.key
+credentials.json
+'@ | Set-Content -Encoding utf8 .gitignore

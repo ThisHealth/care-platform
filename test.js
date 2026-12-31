@@ -1,0 +1,43 @@
+// End-to-end workflow. The AI provider is a local stub used only by this test.
+const {spawn}=require('child_process'),http=require('http'),assert=require('assert');
+const stub=http.createServer(async(q,r)=>{let s='';for await(const c of q)s+=c;const b=JSON.parse(s),m=b.messages.at(-1).content;
+ r.end(JSON.stringify(b.tools&&typeof m==='string'&&m.includes('suggest')?{stop_reason:'tool_use',content:[{type:'tool_use',id:'1',name:'suggest_to_care_team',input:{suggestion:'review diet'}}]}:{content:[{type:'text',text:b.system.includes('zebrafood')?'found':'stub'}]}))}).listen(3998,async()=>{
+ const s=spawn('node',['server.js'],{cwd:__dirname,env:{...process.env,DATA_KEY:'ab'.repeat(32),REQUIRE_MFA:'0',DB:':memory:',PORT:3999,ADMIN_EMAIL:'a@x.test',ADMIN_PASSWORD:'test-password-1',ANTHROPIC_API_KEY:'test',AI_URL:'http://127.0.0.1:3998'}});
+ const client=async(email,org)=>{let cookie='';const c=async(p,b,want=200)=>{const r=await fetch('http://127.0.0.1:3999/api/'+p,{method:b?'POST':'GET',headers:{cookie,'content-type':'application/json'},body:b&&JSON.stringify(b)});const d=await r.json();assert.equal(r.status,want,p+' '+d.error);cookie=r.headers.get('set-cookie')?.split(';')[0]||cookie;return d};await c('login',{org,email,password:'test-password-1'});return c};
+ const who=(name,email,x)=>({name,email,password:'test-password-1',...x});
+ try{await new Promise(r=>setTimeout(r,800));
+  const admin=await client('a@x.test');await admin('users',who('Doc','d@x.test',{roles:['doctor']}));await admin('users',who('Other','o@x.test',{roles:['doctor']}));
+  const doc=await client('d@x.test'),{id}=await doc('patients',who('Test Patient','p@x.test'));
+  await doc('patients/'+id);await doc(`patients/${id}/assign`,{kind:'module',ref_id:1});
+  const {id:ag}=await admin('agents',{name:'Nutrition Assistant',description:'d',prompt:'p',model:'claude-sonnet-5-6'});
+  await doc(`patients/${id}/assign`,{kind:'agent',ref_id:ag},400);
+  for(const status of ['testing','published'])await admin(`agents/${ag}/status`,{status});
+  await doc(`patients/${id}/assign`,{kind:'agent',ref_id:ag});
+  const pt=await client('p@x.test'),view=await pt('patients/'+id);assert(view.modules.length&&view.agents.length);
+  await pt(`patients/${id}/chat/${ag}`,{message:'hello'},403);await pt(`patients/${id}/consent`,{granted:true,version:1});await pt(`patients/${id}/chat/${ag}`,{message:'hello'});assert.equal((await doc('patients/'+id)).messages.length,2);
+  await (await client('o@x.test'))('patients/'+id,null,404);await admin('patients/'+id,null,404);await pt('users',null,403);
+  await admin('users',who('Nurse','n@x.test',{roles:['care_team']}));const nurse=await client('n@x.test');await nurse('patients/'+id,null,404);
+  const [n]=await admin('care-team');await admin(`patients/${id}/care`,{care_id:n.id});await nurse('patients/'+id);
+  await admin('invoices',{patient_id:id,description:'Visit',amount:'500'});await admin('invoices/1/payments',{amount:'600',method:'cash'},400);
+  await admin('invoices/1/payments',{amount:'200',method:'cash'});assert.equal((await pt('invoices'))[0].paid,20000);await pt('invoices',{},403);await admin('invoices/1/void',{},400);
+  const appt={at:'2099-01-01T10:00:00.000Z',reason:'r'};await pt(`patients/${id}/appointments`,appt);await pt(`patients/${id}/appointments`,appt,409);
+  assert.equal((await doc('appointments/2099-01-01/2099-01-01/330')).length,1);
+  await pt('appointments/1',{status:'completed'},403);await pt('appointments/1',{at:'2099-01-02T10:00:00.000Z'});
+  await admin('measures',{name:'Weight',unit:'kg'});await pt(`patients/${id}/readings`,{measure_id:1,value:'70'});
+  await admin('agents',{name:'t',description:'d',prompt:'p',model:'claude-sonnet-5-6',temperature:'0.5'},400);
+  await doc('password',{current:'wrong',password:'another-password'},400);assert((await admin('audit')).length>5);await admin('stats/2000-01-01/2099-12-31');
+  await admin('roles/doctor',{'patients.view':true});await doc(`patients/${id}/notes`,{kind:'note',body:'x'},403);
+  await admin('settings',{name:'Clinic',currency:'INR',ai_enabled:'0'});await pt(`patients/${id}/chat/${ag}`,{message:'hi'},503);
+  await admin('settings',{name:'Clinic',currency:'INR',ai_enabled:'1'});await admin('roles/doctor',{'patients.view':true,records:true,assign:true});
+  await admin('documents',{name:'guide.txt',data:Buffer.from('zebrafood is rich in fibre').toString('base64')});
+  await admin(`agents/${ag}`,{name:'n',description:'d',prompt:'p',model:'claude-sonnet-5-6',t_suggest_to_care_team:'1'});for(const status of ['testing','published'])await admin(`agents/${ag}/status`,{status});
+  await pt(`patients/${id}/chat/${ag}`,{message:'suggest something'});await pt(`patients/${id}/chat/${ag}`,{message:'zebrafood?'});
+  const v=await doc('patients/'+id);assert(v.messages.at(-1).body.includes('found')&&v.messages.at(-1).body.includes('guide.txt'));
+  assert.equal(v.recs.length,1);assert.equal((await pt('patients/'+id)).recs.length,0);await pt('recs/1',{status:'approved'},403);await doc('recs/1',{status:'approved'});await pt('documents',null,403);
+  await admin('orgs',{slug:'clinic-b',name:'B',email:'b@x.test',password:'test-password-1'});const other=await client('b@x.test','clinic-b');
+  assert.equal((await other('patients')).length,0);assert.equal((await other('agents')).length,0);assert.equal((await other('documents')).length,0);await other('patients/'+id,null,404);await other('orgs',null,403);
+  await assert.rejects(client('a@x.test','clinic-b'));
+  await admin('orgs/clinic-b/limits',{plan_users:'1'});await other('users',who('X','y@x.test',{roles:['doctor']}),403);
+  assert((await admin(`agents/${ag}/log`)).some(l=>l.action.includes('suggest')&&!l.action.includes('patient')));
+  console.log('PASS: full workflow and access checks')
+ }catch(e){console.error('FAIL',e.message);process.exitCode=1}finally{s.kill();stub.close()}});
